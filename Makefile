@@ -13,8 +13,7 @@ push-f:
 
 # Ruff
 ruff:
-	ruff check --select I --fix $(TARGETS)
-	python utils/formatter.py --ruff $(TARGETS)
+	python utils/formatter.py --ruff --sort-imports $(TARGETS)
 
 # NLP
 ollama-pull:

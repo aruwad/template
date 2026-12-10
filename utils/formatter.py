@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Align inline comments after Ruff: python utils/align_comments.py .
 
-Use --ruff to format first while preserving existing blank lines before
-standalone comments. Blank groups without comments follow Ruff's layout.
+Use --ruff to leave two blank lines before top-level comment blocks
+and preserve other blank lines. Add --sort-imports to sort imports first.
 Accept files or directories; use Ruff's file discovery and exclusions.
 Align consecutive inline comments with the same indentation in Python
 files and notebook code cells. Add four spaces before every inline comment,
@@ -12,52 +12,77 @@ including isolated comments, independently of alignment padding.
 import argparse
 import io
 import json
+import shutil
 import subprocess
+import sys
 import tokenize
+from collections import Counter
 from pathlib import Path
 
 
-def comments(source: str):
-    """Yield Python comments outside interpolated strings."""
+def tokens(source: str):
+    """Yield non-whitespace tokens outside interpolated strings."""
     string_depth = 0
     for item in tokenize.generate_tokens(io.StringIO(source).readline):
+        if not string_depth and item.type not in {
+            tokenize.INDENT,
+            tokenize.DEDENT,
+            tokenize.NL,
+            tokenize.NEWLINE,
+        }:
+            yield item
         kind = tokenize.tok_name[item.type]
         if kind in {"FSTRING_START", "TSTRING_START"}:
             string_depth += 1
         elif kind in {"FSTRING_END", "TSTRING_END"}:
             string_depth -= 1
-        elif item.type == tokenize.COMMENT and not string_depth:
-            yield item
+
+
+def comments(source: str):
+    return (item for item in tokens(source) if item.type == tokenize.COMMENT)
 
 
 def restore_blank_lines(before: str, after: str) -> str:
-    """Restore missing blank lines before matching standalone comments."""
+    """Preserve gaps except before top-level comment blocks."""
 
     def spacing(source):
         lines = io.StringIO(source).readlines()
-        result = []
-        for item in comments(source):
+        seen = Counter()
+        for item in tokens(source):
             row, column = item.start
+            starts_line = not item.line[:column].strip()
+            # Match tokens across line wrapping and changes in spacing or quotes.
+            key = item.exact_type
+            if starts_line and item.string in {"from", "import"}:
+                key = "import statement"
+            elif item.type == tokenize.NAME:
+                key = item.string
+            elif item.type == tokenize.COMMENT:
+                key = "#" + item.string[1:].strip()
+            seen[key] += 1
+            if not starts_line:
+                continue
             start = row - 1
-            if not item.line[:column].strip():
-                while start > 0 and not lines[start - 1].strip():
-                    start -= 1
-            result.append((item, row - 1 - start))
-        return result
+            while start > 0 and not lines[start - 1].strip():
+                start -= 1
+            yield (key, seen[key]), item, row - 1 - start
 
-    old, new = spacing(before), spacing(after)
-    # Do not guess which section owns a gap if comments were changed or reordered.
-    if [item.string[1:].strip() for item, _ in old] != [
-        item.string[1:].strip() for item, _ in new
-    ]:
-        return after
-
+    old = {key: count for key, _, count in spacing(before)}
     lines = io.StringIO(after).readlines()
     newline = "\r\n" if "\r\n" in after else "\n"
-    for (_, count), (item, current) in reversed(list(zip(old, new))):
+    for key, item, current in reversed(list(spacing(after))):
         row, column = item.start
-        if count > current and not item.line[:column].strip():
-            lines[row - 1 : row - 1] = [newline] * (count - current)
+        start = row - 1 - current
+        count = old.get(key, current)
+        if (
+            item.type == tokenize.COMMENT
+            and column == 0
+            and start > 0
+            and (count or not lines[start - 1].startswith("#"))
+        ):
+            count = 2
+        if count != current:
+            lines[start : row - 1] = [newline] * count
     return "".join(lines)
 
 
@@ -120,7 +145,10 @@ def main() -> None:
     parser.add_argument(
         "--ruff",
         action="store_true",
-        help="run Ruff first, preserving blank lines before standalone comments",
+        help="format with Ruff, keeping two blank lines before top-level comment blocks",
+    )
+    parser.add_argument(
+        "--sort-imports", action="store_true", help="sort imports first"
     )
     parser.add_argument(
         "--gap",
@@ -129,14 +157,17 @@ def main() -> None:
         help="spaces before comments (default: 4)",
     )
     args = parser.parse_args()
+    if args.sort_imports and not args.ruff:
+        parser.error("--sort-imports requires --ruff")
     if args.gap < 2:
         parser.error("--gap must be at least 2")
     gap = " " * args.gap
 
     try:
         paths = [str(Path(path).resolve(strict=True)) for path in args.paths]
+        ruff = ["ruff"] if shutil.which("ruff") else [sys.executable, "-m", "ruff"]
         result = subprocess.run(
-            ["ruff", "check", "--show-files", *paths],
+            [*ruff, "check", "--show-files", *paths],
             capture_output=True,
             encoding="utf-8",
             check=True,
@@ -147,8 +178,12 @@ def main() -> None:
             if Path(filename).suffix in {".py", ".pyi", ".ipynb"}
         ]
         snapshots = {path: path.read_bytes() for path in files} if args.ruff else {}
+        if args.sort_imports:
+            subprocess.run(
+                [*ruff, "check", "--select", "I", "--fix", *paths], check=True
+            )
         if args.ruff:
-            subprocess.run(["ruff", "format", *paths], check=True)
+            subprocess.run([*ruff, "format", *paths], check=True)
 
         for path in files:
             original = path.read_bytes()
