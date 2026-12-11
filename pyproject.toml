@@ -5,4 +5,4 @@ ignore = ["E501"]
 lines-after-imports = 2
 
 [tool.ruff]
-line-length = 88
+line-length = 75
